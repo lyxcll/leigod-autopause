@@ -545,7 +545,13 @@ EVENT_RE = re.compile(
     r"notify \[accelerating-status-change\] (?P<json>\{.*\})"
 )
 
-STOP_STATUSES = {"normal", "stop", "stopped", "failed"}
+STOP_STATUSES = {"normal", "stop", "stopped", "failed",
+                 # 客户端退出 / 换了一个客户端进程 / 手动暂停计时，也都算加速结束
+                 "client-exit", "client-start", "user-pause"}
+# 日志每行开头：[进程号][时间戳] ...
+LINE_RE = re.compile(
+    r"^\[(?P<pid>[0-9]+)\]\[(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\]\s*(?P<rest>.*)$"
+)
 
 # 客户端每次「本地启动游戏」都会记一条，里面带着游戏自己的进程名，例如：
 #   ipc handle launch-local-game with [{"game_id":110,"game_process":"RainbowSix.exe,RainbowSix_Vulkan.exe",...}]
@@ -620,22 +626,51 @@ def read_accel_state(install_dir: str, merge_gap_minutes: float = 10.0) -> dict:
     normal -> before-start -> running，中间的空档小于 merge_gap_minutes
     时视为同一次加速，不重置计时起点。
     """
-    state = {"accelerating": False, "game": "", "game_id": "", "since": None, "status": "unknown"}
+    state = {"accelerating": False, "game": "", "game_id": "", "since": None, "status": "unknown",
+             "exit_unpaused": None, "timing_since": None}
     logs = newest_files(os.path.join(install_dir, "resources", "llogs", "main-*.log"), 2)
     events: list[tuple[datetime, str, str, str]] = []
+    seen_pids: set[str] = set()
     for path in logs:
         try:
             text = _decode(open(path, "rb").read())
         except Exception:
             continue
-        for m in EVENT_RE.finditer(text):
+        for line in text.splitlines():
+            lm = LINE_RE.match(line)
+            if not lm:
+                continue
+            synthetic: list[str] = []
+            # 第一次见到这个进程号 = 客户端（重新）启动了，之前的加速不可能还在
+            if lm.group("pid") not in seen_pids:
+                seen_pids.add(lm.group("pid"))
+                synthetic.append("client-start")
+            rest = lm.group("rest")
+            m = EVENT_RE.search(line) if "accelerating-status-change" in rest else None
+            if m is None:
+                if rest.rstrip().endswith("handle destroy"):
+                    synthetic.append("client-exit")      # 客户端被关掉
+                elif "ipc handle pause-user-time" in rest:
+                    synthetic.append("user-pause")       # 用户在客户端里点了暂停计时
+                elif "ipc handle recover-user-time" in rest:
+                    synthetic.append("user-recover")     # 用户在客户端里点了恢复计时
+            if not synthetic and m is None:
+                continue
+            try:
+                ts = datetime.strptime(lm.group("ts"), "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            for status in synthetic:
+                events.append((ts, status, "", ""))
+            if m is None:
+                continue
             try:
                 payload = json.loads(m.group("json"))
             except Exception:
                 continue
             option = payload.get("option") or {}
             events.append((
-                datetime.strptime(m.group("ts"), "%Y-%m-%d %H:%M:%S"),
+                ts,
                 str(payload.get("status", "")).lower(),
                 str(option.get("game_id", "")),
                 option.get("game_name") or "",
@@ -646,8 +681,19 @@ def read_accel_state(install_dir: str, merge_gap_minutes: float = 10.0) -> dict:
     episode_game = ""
     episode_gid = ""
     last_end: datetime | None = None
+    # 客户端在加速中直接退出/重启、之后又没见到暂停记录 → 计时可能还在走
+    exit_unpaused: datetime | None = None
+    # 计时从什么时候开始在走（恢复计时 / 开始加速），直到日志里出现暂停为止
+    timing_since: datetime | None = None
     for ts, status, gid, game in events:
+        if status == "user-recover":
+            timing_since = ts
+            state["status"] = status
+            continue
         if status == "running":
+            exit_unpaused = None
+            if episode_start is None:
+                timing_since = ts       # 新一轮加速 = 计时肯定在走
             if episode_start is None:
                 # 同一游戏在 merge_gap 内重启，算同一次加速
                 if last_end and (ts - last_end).total_seconds() <= merge_gap_minutes * 60:
@@ -658,6 +704,13 @@ def read_accel_state(install_dir: str, merge_gap_minutes: float = 10.0) -> dict:
             state.update(accelerating=True, status=status,
                          game=_clean_game(episode_game, episode_gid), game_id=episode_gid)
         elif status in STOP_STATUSES:
+            if status == "user-pause":
+                exit_unpaused = None
+                timing_since = None
+            elif status in ("client-exit", "client-start") and (
+                    episode_start is not None or timing_since is not None):
+                # 加速中 / 计时中直接关了客户端
+                exit_unpaused = ts
             if episode_start is not None:
                 last_end = ts
             episode_start = None
@@ -665,7 +718,28 @@ def read_accel_state(install_dir: str, merge_gap_minutes: float = 10.0) -> dict:
         else:  # before-start 之类
             state["status"] = status
     state["since"] = episode_start if state["accelerating"] else None
+    state["exit_unpaused"] = None if state["accelerating"] else exit_unpaused
+    state["timing_since"] = timing_since
     return state
+
+
+PAUSE_MARK = os.path.join(BASE_DIR, ".last_pause")
+
+
+def _mark_paused() -> None:
+    """记下「本工具刚确认过账号是暂停的」。本工具调接口暂停不会写进雷神日志，靠这个去重。"""
+    try:
+        with open(PAUSE_MARK, "w", encoding="utf-8") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        pass
+
+
+def _last_pause_time() -> datetime | None:
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(PAUSE_MARK))
+    except OSError:
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -860,9 +934,11 @@ def do_pause(install_dir: str, cfg: dict, reason: str) -> bool:
     code = resp.get("code")
     msg = str(resp.get("msg", "")).strip()
     if code == 0:
+        _mark_paused()
         log(f"✅ 已暂停（{reason}）token={mask(token)} msg={msg}")
         return True
     if code == 400803:
+        _mark_paused()
         log(f"👌 已经是暂停状态（{reason}）code=400803 {msg}")
         return True
     if code == 400007:
@@ -880,6 +956,12 @@ def collect(install_dirs: list[str], cfg: dict) -> dict:
     state = read_accel_state(install_dir) if install_dir else {
         "accelerating": False, "game": "", "since": None, "status": "no-install"
     }
+    # 本工具在这之后已经暂停过（或确认过是暂停的）→ 这些「计时还在走」的线索作废
+    lp = _last_pause_time()
+    if lp:
+        for key in ("timing_since", "exit_unpaused"):
+            if state.get(key) and lp >= state[key]:
+                state[key] = None
     gid = str(state.get("game_id") or "")
     exes: list[str] = []
     auto_used = False
@@ -918,6 +1000,9 @@ def print_status(info: dict, cfg: dict) -> None:
         since = st["since"]
         dur = (datetime.now() - since).total_seconds() / 60 if since else 0
         print(f"当前游戏 : {st['game'] or '(未知)'}  已加速 {dur:.1f} 分钟")
+    elif st.get("timing_since"):
+        print(f"计时状态 : " + c("计时中", "yellow")
+              + f"（{st['timing_since']:%m-%d %H:%M} 起计时在走，还没暂停）")
     if info.get("game_wanted"):
         running = info.get("game_running") or []
         src = "自动识别" if info.get("game_auto") else "手动配置"
@@ -934,7 +1019,15 @@ def should_pause(info: dict, cfg: dict) -> tuple[bool, str]:
     if cfg.get("only_when_client_running", True) and not info["client"]:
         return False, "雷神客户端没在运行"
     if not st["accelerating"]:
-        return False, "当前没有在加速"
+        # 没在加速，但计时在走（恢复了计时没加速 / 停了加速没暂停）→ 空闲够久也暂停
+        tsince = st.get("timing_since")
+        if not tsince or not info["install_dir"]:
+            return False, "当前没有在加速"
+        idle_min = info["idle"] / 60.0
+        if idle_min < cfg["idle_minutes"]:
+            return False, (f"计时中但没在加速；空闲 {idle_min:.1f} 分钟"
+                           f" < {cfg['idle_minutes']} 分钟")
+        return True, "计时中但没在加速 + 长时间没操作"
     if not info["install_dir"]:
         return False, "没找到雷神安装目录"
     idle_min = info["idle"] / 60.0
@@ -1047,16 +1140,108 @@ def cmd_watch(cfg: dict, dry_run: bool = False) -> int:
     except Exception:
         pass
 
+    # 补暂停。关机 / 直接关客户端都不会自动暂停计时，这里兜底。
+    orphan_done = None       # 已经处理过的「没暂停就退出」事件
+    orphan_fail = 0
+    timing_done = None       # 放弃处理（或演练里已报过）的那次计时
+    timing_fail = 0
+    noclient_hits = 0       # 连续几次看到「日志说在加速，但客户端进程不在」
+    try:
+        # 守护刚启动（开机登录 / 被拉回）：只要当前不在加速、也不是正要开始加速，就补一次暂停。
+        # 已经是暂停状态时接口只会回 400803，没有副作用。
+        st0 = collect(install_dirs, cfg)["state"]
+        if not st0["accelerating"] and st0["status"] in STOP_STATUSES | {"unknown"}:
+            if dry_run:
+                log("🧪 [dry-run] 会暂停：守护启动，补一次暂停")
+            elif do_pause(install_dir, cfg, "守护启动，补一次暂停"):
+                if st0.get("exit_unpaused"):
+                    orphan_done = ("exit", st0["exit_unpaused"])
+    except Exception as e:
+        log(f"⚠️ 启动补暂停异常: {type(e).__name__}: {e}")
+
+    client_prev = client_running()   # 上一轮客户端进程在不在
+    exit_pending = 0                 # 「客户端刚关，立即暂停」还剩几次重试
+
     while True:
         running: list[str] = []
         try:
             info = collect(install_dirs, cfg)
             st = info["state"]
             gid = info.get("game_ids") or ""
+
+            # 亲眼看到客户端进程从有到无 → 立即暂停，不等空闲阈值
+            client_now = info["client"]
+            if client_prev and not client_now:
+                time.sleep(2)   # 复核一次，免得进程列表偶尔取不全时误停
+                names = _process_names(ttl=0)
+                if names and "leigod" not in names:
+                    exit_pending = 5
+                else:
+                    client_now = True
+            if client_now:
+                exit_pending = 0
+            client_prev = client_now
+            if exit_pending > 0:
+                why = "雷神客户端已关闭，立即暂停"
+                if dry_run:
+                    log(f"🧪 [dry-run] 会暂停：{why}")
+                    exit_pending = 0
+                elif do_pause(install_dir, cfg, why):
+                    exit_pending = 0
+                    if st["accelerating"]:
+                        orphan_done = ("noclient", st["since"])
+                        paused_since = st["since"]
+                    info = collect(install_dirs, cfg)   # 暂停标记已更新，重新取一次状态
+                    st = info["state"]
+                else:
+                    exit_pending -= 1
+
+            orphan = None
+            if not st["accelerating"] and st.get("exit_unpaused"):
+                orphan = ("exit", st["exit_unpaused"])
+                noclient_hits = 0
+            elif ((st["accelerating"] or st.get("timing_since"))
+                  and not info["client"] and _process_names()):
+                # 连续两次都没看到客户端进程才算数，免得进程列表偶尔取不全时误停
+                noclient_hits += 1
+                if noclient_hits >= 2:
+                    orphan = ("noclient", st["since"] or st.get("timing_since"))
+            else:
+                noclient_hits = 0
+            if orphan and orphan != orphan_done:
+                why = "客户端已退出但计时没暂停，补一次暂停"
+                if dry_run:
+                    log(f"🧪 [dry-run] 会暂停：{why}")
+                    orphan_done = orphan
+                elif do_pause(install_dir, cfg, why):
+                    orphan_done, orphan_fail = orphan, 0
+                    if st["accelerating"]:
+                        paused_since = st["since"]
+                else:
+                    orphan_fail += 1
+                    if orphan_fail >= 5:
+                        log("⚠️ 补暂停连续失败，这次不再尝试")
+                        orphan_done, orphan_fail = orphan, 0
+
             if not st["accelerating"]:
                 paused_since = game_seen = gone_since = None
                 episode_gid = ""
                 fail_count = 0
+                # 没在加速但计时在走，空闲够久就暂停
+                tsince = st.get("timing_since")
+                if tsince and tsince != timing_done:
+                    will, why = should_pause(info, cfg)
+                    if will:
+                        if dry_run:
+                            log(f"🧪 [dry-run] 会暂停：{why}")
+                            timing_done = tsince
+                        elif do_pause(install_dir, cfg, why):
+                            timing_fail = 0
+                        else:
+                            timing_fail += 1
+                            if timing_fail >= 5:
+                                log("⚠️ 连续暂停失败，这次计时不再尝试")
+                                timing_done, timing_fail = tsince, 0
             else:
                 if paused_since is not None and st["since"] != paused_since:
                     # 客户端重新开始了一轮加速
@@ -1114,7 +1299,16 @@ def cmd_watch(cfg: dict, dry_run: bool = False) -> int:
                     f"{'本轮已处理' if paused_since is not None else '本轮未处理'}")
         except Exception as e:
             log(f"⚠️ 检查异常: {type(e).__name__}: {e}")
-        time.sleep(interval)
+        # 等下一轮的同时每 3 秒瞄一眼客户端进程，一关掉就提前进入下一轮
+        slept = 0.0
+        while slept < interval:
+            time.sleep(3)
+            slept += 3
+            try:
+                if client_prev and "leigod" not in _process_names(ttl=0):
+                    break
+            except Exception:
+                pass
 
 
 def _pythonw() -> str:
@@ -1166,10 +1360,11 @@ def cmd_install(cfg: dict) -> int:
         # 否则查询直接报错（v1.3.1 实测：循环静默不动）。这里按进程名查，
         # 路径匹配交给 VBScript 的 InStr。
         if getattr(sys, "frozen", False):
-            proc_name = os.path.basename(sys.executable)
+            name_cond = f"Name='{os.path.basename(sys.executable)}'"
             want_dir = BASE_DIR
         else:
-            proc_name = "pythonw.exe"
+            # 微软商店版 Python 的进程名是 pythonw3.10.exe 之类，不是 pythonw.exe
+            name_cond = "Name LIKE 'pythonw%'"
             want_dir = os.path.dirname(os.path.abspath(__file__))
         try:
             os.makedirs(os.path.dirname(link), exist_ok=True)
@@ -1194,7 +1389,7 @@ def cmd_install(cfg: dict) -> int:
                 # WMI 对象放在循环里取：万一开机早期 WMI 还没就绪，下一轮会自愈
                 f.write('  Set svc = GetObject("winmgmts:\\\\.\\root\\cimv2")\n')
                 f.write('  Set q = svc.ExecQuery("SELECT CommandLine FROM Win32_Process '
-                        f"WHERE Name='{proc_name}'\")\n")
+                        f"WHERE {name_cond}\")\n")
                 f.write("  n = 0\n")
                 f.write("  For Each p In q\n")
                 f.write("    If Not IsNull(p.CommandLine) Then\n")
@@ -1322,7 +1517,7 @@ def _kill_running() -> None:
                         "/FI", f"PID ne {os.getpid()}"], capture_output=True)
     # 兼容脚本版：pythonw.exe 里跑着 leigod_autopause.py 的实例也一起结束
     ps = (
-        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe'\" | "
+        "Get-CimInstance Win32_Process -Filter \"Name LIKE 'pythonw%'\" | "
         "Where-Object { $_.CommandLine -like '*leigod_autopause.py*' } | "
         "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
     )
@@ -1712,6 +1907,41 @@ def cmd_selftest(cfg: dict) -> int:
                     '{"id":"271","status":"running","option":{"game_id":271,'
                     '"game_name":"文明6"}}\n'.encode("gbk"))
         check("GBK 日志可读", read_accel_state(tmp)["game"], "文明6")
+
+        # 客户端退出 / 手动暂停 / 客户端重启 都要算加速结束
+        run_line = ('[{pid}][2026-01-03 {t}.000] [debug] notify [accelerating-status-change] '
+                    '{{"id":"271","status":"running","option":{{"game_id":271,"game_name":"Civ6"}}}}\n')
+
+        def add(text: str) -> None:
+            with open(gbk_log, "ab") as f:
+                f.write(text.encode("ascii"))
+
+        add("[1234][2026-01-03 09:00:00.000] [info]  handle destroy\n")
+        check("客户端退出后不再加速", read_accel_state(tmp)["accelerating"], False)
+        check("退出没暂停要补", read_accel_state(tmp)["exit_unpaused"] is not None, True)
+        add(run_line.format(pid=1234, t="10:00:00"))
+        check("重新加速能识别", read_accel_state(tmp)["accelerating"], True)
+        check("加速中不补暂停", read_accel_state(tmp)["exit_unpaused"], None)
+        add("[1234][2026-01-03 11:00:00.000] [info]  ipc handle pause-user-time with [{}]\n")
+        check("手动暂停后不再加速", read_accel_state(tmp)["accelerating"], False)
+        check("手动暂停后不用补", read_accel_state(tmp)["exit_unpaused"], None)
+        check("手动暂停后计时停了", read_accel_state(tmp)["timing_since"], None)
+        add("[1234][2026-01-03 11:30:00.000] [info]  ipc handle recover-user-time with [{}]\n")
+        st_rec = read_accel_state(tmp)
+        check("恢复计时不算加速", st_rec["accelerating"], False)
+        check("恢复计时后计时在走", st_rec["timing_since"] is not None, True)
+        fake = {"state": st_rec, "client": True, "install_dir": tmp, "idle": 3600.0}
+        check("计时中空闲够久会暂停", should_pause(fake, DEFAULT_CONFIG)[0], True)
+        fake["idle"] = 5.0
+        check("计时中刚操作过不暂停", should_pause(fake, DEFAULT_CONFIG)[0], False)
+        add("[1234][2026-01-03 11:40:00.000] [info]  handle destroy\n")
+        check("计时中关客户端要补", read_accel_state(tmp)["exit_unpaused"] is not None, True)
+        add(run_line.format(pid=1234, t="12:00:00"))
+        add("[5678][2026-01-03 13:00:00.000] [info]  app ready\n")
+        check("客户端重启后不再加速", read_accel_state(tmp)["accelerating"], False)
+        check("重启没暂停要补", read_accel_state(tmp)["exit_unpaused"] is not None, True)
+        add(run_line.format(pid=5678, t="14:00:00"))
+        check("新进程里加速能识别", read_accel_state(tmp)["accelerating"], True)
 
         check("坏游戏名回退", _clean_game("����6", "271"), "游戏#271")
         m = TOKEN_RE.search("GET /api/user/info?account_token=abcDEF123456_xyz&lang=zh_CN")
